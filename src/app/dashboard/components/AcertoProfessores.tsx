@@ -3,10 +3,10 @@
 import { useState, useEffect, useCallback } from 'react'
 import { supabase } from '@/lib/supabase'
 import { Periodo, getRange, parseProfessores, formatarValor } from '@/lib/dateUtils'
-import { ChevronDown, ChevronRight, User, Calendar, Receipt, Calculator } from 'lucide-react'
+import { ChevronDown, ChevronRight, Calendar, Receipt, Calculator } from 'lucide-react'
 
 interface AcertoProfessoresProps {
-  periodo: Periodo | string // Aceita os períodos padrão e também strings como "05/2026"
+  periodo: Periodo | string
 }
 
 interface AulaDetalhe {
@@ -30,21 +30,32 @@ function formatarDataCurta(dataStr: string) {
   return `${partes[2]}/${partes[1]}`
 }
 
-// NOVO: Função para lidar com meses específicos vindos do seletor
+function limparNome(nomeRaw: string) {
+  return nomeRaw.replace(/["\[\]]/g, '').trim()
+}
+
+function capitalizarNome(nome: string) {
+  return nome
+    .split(/\s+/)
+    .map(p => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase())
+    .join(' ')
+}
+
 function getCustomRange(periodoStr: string) {
-  // Tenta ver se é um dos padrões conhecidos
-  if (periodoStr === 'Tudo' || periodoStr === 'Hoje' || periodoStr === 'SemanaAtual' || periodoStr === 'MesAtual' || periodoStr === 'MesAnterior') {
-    return getRange(periodoStr as Periodo)
+  const p = periodoStr.trim().toLowerCase()
+
+  // Períodos padrão do FinanceiroTab ('hoje', 'semana', 'mes', 'tudo')
+  if (['hoje', 'semana', 'mes', 'tudo'].includes(p)) {
+    return getRange(p as Periodo)
   }
 
-  // Se for formato "MM/YYYY" (Mês Específico)
-  if (periodoStr.includes('/')) {
-    const [mes, ano] = periodoStr.split('/')
+  // Formato "MM/YYYY" (Mês Específico)
+  if (p.includes('/')) {
+    const [mes, ano] = p.split('/')
     if (mes && ano) {
       const dataInicio = new Date(Number(ano), Number(mes) - 1, 1)
-      const dataFim = new Date(Number(ano), Number(mes), 0) // Último dia do mês
+      const dataFim = new Date(Number(ano), Number(mes), 0)
 
-      // Formata para YYYY-MM-DD
       const formatIso = (d: Date) => {
         const y = d.getFullYear()
         const m = String(d.getMonth() + 1).padStart(2, '0')
@@ -56,7 +67,20 @@ function getCustomRange(periodoStr: string) {
     }
   }
 
-  // Fallback seguro
+  // Ano atual
+  if (p === 'ano') {
+    const agora = new Date()
+    const a = agora.getFullYear()
+    const m = String(agora.getMonth() + 1).padStart(2, '0')
+    const d = String(agora.getDate()).padStart(2, '0')
+    return { inicio: `${a}-01-01`, fim: `${a}-${m}-${d}` }
+  }
+
+  // Ano específico (ex: "2026")
+  if (/^\d{4}$/.test(p)) {
+    return { inicio: `${p}-01-01`, fim: `${p}-12-31` }
+  }
+
   return { inicio: null, fim: null }
 }
 
@@ -67,9 +91,8 @@ export default function AcertoProfessores({ periodo }: AcertoProfessoresProps) {
 
   const carregarDados = useCallback(async () => {
     setLoading(true)
-    
-    // CORREÇÃO AQUI: Usa a nova função que entende os meses específicos
-    let { inicio, fim } = getCustomRange(String(periodo))
+
+    const { inicio, fim } = getCustomRange(String(periodo))
 
     let aulasQ = supabase
       .from('registro_aulas')
@@ -86,10 +109,39 @@ export default function AcertoProfessores({ periodo }: AcertoProfessoresProps) {
     const aulasList = aulas ?? []
     const profsList = profs ?? []
 
-    const profsMap = profsList.reduce((acc, prof) => {
-      acc[prof.nome] = Number(prof.valor_aula) || 100
-      return acc
-    }, {} as Record<string, number>)
+    // Mapas para unificar nomes antigos (ex: "Arthur") com o cadastro oficial ("Arthur Jobim")
+    const profsValorMap: Record<string, number> = {}
+    const nomeOficialExato: Record<string, string> = {}
+    const contagemPrimeiroNome: Record<string, number> = {}
+    const mapaPrimeiroNome: Record<string, string> = {}
+
+    profsList.forEach(prof => {
+      const oficial = limparNome(prof.nome)
+      const lower = oficial.toLowerCase()
+      const primeiroNome = lower.split(/\s+/)[0]
+
+      profsValorMap[lower] = Number(prof.valor_aula) || 100
+      nomeOficialExato[lower] = oficial
+
+      contagemPrimeiroNome[primeiroNome] = (contagemPrimeiroNome[primeiroNome] || 0) + 1
+      mapaPrimeiroNome[primeiroNome] = oficial
+    })
+
+    const resolverNomeProfessor = (nomeRaw: string): string => {
+      const limpo = limparNome(nomeRaw)
+      const lower = limpo.toLowerCase()
+      if (!limpo || lower === 'sem professor') return ''
+
+      // 1. Bate exatamente com o cadastro oficial
+      if (nomeOficialExato[lower]) return nomeOficialExato[lower]
+
+      // 2. Registro antigo com apenas o primeiro nome (unifica se for único no cadastro)
+      if (!lower.includes(' ') && contagemPrimeiroNome[lower] === 1) {
+        return mapaPrimeiroNome[lower]
+      }
+
+      return capitalizarNome(limpo)
+    }
 
     const agrupamento: Record<string, ResumoProfessor> = {}
 
@@ -97,15 +149,18 @@ export default function AcertoProfessores({ periodo }: AcertoProfessoresProps) {
       const nomesProfs = parseProfessores(aula.nome_professor)
       if (!nomesProfs || nomesProfs.length === 0) return
 
-      nomesProfs.forEach(nome => {
-        const valorRepasse = profsMap[nome] ?? 100
+      nomesProfs.forEach(nomeRaw => {
+        const nomeUnificado = resolverNomeProfessor(nomeRaw)
+        if (!nomeUnificado) return
 
-        if (!agrupamento[nome]) {
-          agrupamento[nome] = { nome, total: 0, aulas: [] }
+        const valorRepasse = profsValorMap[nomeUnificado.toLowerCase()] ?? 100
+
+        if (!agrupamento[nomeUnificado]) {
+          agrupamento[nomeUnificado] = { nome: nomeUnificado, total: 0, aulas: [] }
         }
 
-        agrupamento[nome].total += valorRepasse
-        agrupamento[nome].aulas.push({
+        agrupamento[nomeUnificado].total += valorRepasse
+        agrupamento[nomeUnificado].aulas.push({
           id: aula.id,
           data_aula: aula.data_aula,
           nome_cliente: aula.nome_cliente || 'Aluno não informado',
@@ -129,11 +184,7 @@ export default function AcertoProfessores({ periodo }: AcertoProfessoresProps) {
   }, [carregarDados])
 
   function toggleExpandir(nomeProf: string) {
-    if (expandidoId === nomeProf) {
-      setExpandidoId(null)
-    } else {
-      setExpandidoId(nomeProf)
-    }
+    setExpandidoId(prev => (prev === nomeProf ? null : nomeProf))
   }
 
   const totalPeriodo = resumo.reduce((s, r) => s + r.total, 0)
