@@ -2,19 +2,25 @@
 
 import { useState, useEffect } from 'react'
 import { supabase } from '@/lib/supabase'
-import { formatarValor, parseProfessores } from '@/lib/dateUtils' // <-- ADICIONAMOS A FUNÇÃO DE LIMPEZA AQUI
+import { formatarValor, parseProfessores } from '@/lib/dateUtils'
 import { useLanguage } from '@/contexts/LanguageContext'
 import { Lightbulb, Building, Flame, PieChart, Users, Package, GraduationCap } from 'lucide-react'
 
-// Função Mágica super-reforçada para limpar qualquer lixo da planilha antiga
-function padronizarNomeProf(nomeRaw: string): string {
+function limparNome(nomeRaw: string): string {
   if (!nomeRaw) return ''
-  // Se vier com aspas ou colchetes perdidos da planilha, limpamos tudo:
-  const limpo = nomeRaw.replace(/["\[\]]/g, '').trim().toLowerCase()
-  if (limpo === '' || limpo === 'sem professor') return '' 
-  
-  // Primeira letra maiúscula: arthur -> Arthur
-  return limpo.charAt(0).toUpperCase() + limpo.slice(1)
+  return nomeRaw.replace(/["\[\]]/g, '').trim()
+}
+
+function capitalizarNome(nome: string): string {
+  return nome
+    .split(/\s+/)
+    .map(p => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase())
+    .join(' ')
+}
+
+function limparFormaPagamento(forma?: string | null): string {
+  if (!forma) return ''
+  return forma.includes('| Desc:') ? forma.split('| Desc:')[0].trim() : forma.trim()
 }
 
 export default function InsightsTab() {
@@ -40,8 +46,41 @@ export default function InsightsTab() {
   useEffect(() => {
     async function fetchInsights() {
       setLoading(true)
-      const { data: aulas } = await supabase.from('registro_aulas').select('*').eq('excluido', false)
-      const { data: pacotes } = await supabase.from('pacotes').select('*').eq('excluido', false)
+
+      const [{ data: aulas }, { data: pacotes }, { data: profsCadastro }] = await Promise.all([
+        supabase.from('registro_aulas').select('*').eq('excluido', false),
+        supabase.from('pacotes').select('*').eq('excluido', false),
+        supabase.from('professores').select('nome')
+      ])
+
+      // Mapas para unificar primeiro nome antigo ("Arthur") com nome oficial ("Arthur Jobim")
+      const nomeOficialExato: Record<string, string> = {}
+      const contagemPrimeiroNome: Record<string, number> = {}
+      const mapaPrimeiroNome: Record<string, string> = {}
+
+      ;(profsCadastro ?? []).forEach(prof => {
+        const oficial = limparNome(prof.nome)
+        const lower = oficial.toLowerCase()
+        const primeiroNome = lower.split(/\s+/)[0]
+
+        nomeOficialExato[lower] = oficial
+        contagemPrimeiroNome[primeiroNome] = (contagemPrimeiroNome[primeiroNome] || 0) + 1
+        mapaPrimeiroNome[primeiroNome] = oficial
+      })
+
+      const resolverNomeProfessor = (nomeRaw: string): string => {
+        const limpo = limparNome(nomeRaw)
+        const lower = limpo.toLowerCase()
+        if (!limpo || lower === 'sem professor') return ''
+
+        if (nomeOficialExato[lower]) return nomeOficialExato[lower]
+
+        if (!lower.includes(' ') && contagemPrimeiroNome[lower] === 1) {
+          return mapaPrimeiroNome[lower]
+        }
+
+        return capitalizarNome(limpo)
+      }
 
       let banc = 0, esp = 0
       let part = 0, grp = 0
@@ -63,20 +102,20 @@ export default function InsightsTab() {
 
       aulas?.forEach(a => {
         const valorPago = a.status_pagamento === 'Pago' ? Number(a.valor_aula) : (a.status_pagamento === 'Parcial' ? Number(a.valor_pago || 0) : 0)
+        const formaLimpa = limparFormaPagamento(a.forma_pagamento)
         
-        if (['Pix', 'Cartão de Crédito'].includes(a.forma_pagamento)) banc += valorPago
-        else if (['Dinheiro', 'Depix'].includes(a.forma_pagamento)) esp += valorPago
+        if (['Pix', 'Cartão de Crédito'].includes(formaLimpa)) banc += valorPago
+        else if (['Dinheiro', 'Depix'].includes(formaLimpa)) esp += valorPago
 
         if (a.modalidade === 'Aula Particular') part += valorPago
         else if (a.modalidade === 'Aula Grupo') grp += valorPago
 
         if (!a.pacote_id) avulso += valorPago
 
-        // NOVO: Usa a função oficial do sistema (parseProfessores) que quebra a formatação quebrada da planilha
         const arrayProfs = parseProfessores(a.nome_professor)
         if (arrayProfs && arrayProfs.length > 0) {
           arrayProfs.forEach((profNome: string) => {
-            const nomeUnificado = padronizarNomeProf(profNome)
+            const nomeUnificado = resolverNomeProfessor(profNome)
             if (nomeUnificado) {
               profs[nomeUnificado] = (profs[nomeUnificado] || 0) + 1
             }
@@ -89,9 +128,10 @@ export default function InsightsTab() {
 
       pacotes?.forEach(p => {
         const valorPago = Number(p.valor_pago || 0)
+        const formaLimpa = limparFormaPagamento(p.forma_pagamento)
 
-        if (['Pix', 'Cartão de Crédito'].includes(p.forma_pagamento)) banc += valorPago
-        else if (['Dinheiro', 'Depix'].includes(p.forma_pagamento)) esp += valorPago
+        if (['Pix', 'Cartão de Crédito'].includes(formaLimpa)) banc += valorPago
+        else if (['Dinheiro', 'Depix'].includes(formaLimpa)) esp += valorPago
 
         pct += valorPago
 
