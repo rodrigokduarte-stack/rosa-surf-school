@@ -1,10 +1,10 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { supabase } from '@/lib/supabase'
 import { formatarValor, parseProfessores } from '@/lib/dateUtils'
 import { useLanguage } from '@/contexts/LanguageContext'
-import { Lightbulb, Building, Flame, PieChart, Users, Package, GraduationCap } from 'lucide-react'
+import { Lightbulb, Building, Flame, PieChart, Users, Package, GraduationCap, ChevronDown } from 'lucide-react'
 
 function limparNome(nomeRaw: string): string {
   if (!nomeRaw) return ''
@@ -23,6 +23,11 @@ function limparFormaPagamento(forma?: string | null): string {
   return forma.includes('| Desc:') ? forma.split('| Desc:')[0].trim() : forma.trim()
 }
 
+interface RegistroProfRanking {
+  nome: string
+  ano: string
+}
+
 export default function InsightsTab() {
   const { t, language } = useLanguage()
   const [loading, setLoading] = useState(true)
@@ -32,7 +37,11 @@ export default function InsightsTab() {
   const [pacotesData, setPacotesData] = useState({ avulso: 0, pacote: 0 })
   const [topMeses, setTopMeses] = useState<{ mes: string; total: number }[]>([])
   const [topClientes, setTopClientes] = useState<{ nome: string; total: number }[]>([])
-  const [topProfessores, setTopProfessores] = useState<{ nome: string; total: number }[]>([])
+
+  // Dados e filtro de ano exclusivos do Ranking de Professores
+  const [registrosProfs, setRegistrosProfs] = useState<RegistroProfRanking[]>([])
+  const [anosDisponiveis, setAnosDisponiveis] = useState<string[]>([])
+  const [anoRanking, setAnoRanking] = useState<string>('todos')
 
   const textosRanking = { pt: 'Ranking de Professores', en: 'Instructors Ranking', es: 'Ranking de Profesores' }
   const labelRankingProfs = textosRanking[language as keyof typeof textosRanking] || 'Ranking de Professores'
@@ -42,6 +51,19 @@ export default function InsightsTab() {
 
   const textosAulas = { pt: 'aulas', en: 'classes', es: 'clases' }
   const labelAulas = textosAulas[language as keyof typeof textosAulas] || 'aulas'
+
+  const textosTodosAnos = { pt: 'Todos os anos', en: 'All years', es: 'Todos los años' }
+  const labelTodosAnos = textosTodosAnos[language as keyof typeof textosTodosAnos] || 'Todos os anos'
+
+  const textosGeral = { pt: 'Geral', en: 'All time', es: 'General' }
+  const labelGeral = textosGeral[language as keyof typeof textosGeral] || 'Geral'
+
+  const textosVazioRanking = {
+    pt: 'Nenhuma aula registrada neste ano.',
+    en: 'No classes recorded in this year.',
+    es: 'No hay clases registradas en este año.'
+  }
+  const labelVazioRanking = textosVazioRanking[language as keyof typeof textosVazioRanking] || textosVazioRanking.pt
 
   useEffect(() => {
     async function fetchInsights() {
@@ -53,19 +75,36 @@ export default function InsightsTab() {
         supabase.from('professores').select('nome')
       ])
 
-      // Mapas para unificar primeiro nome antigo ("Arthur") com nome oficial ("Arthur Jobim")
       const nomeOficialExato: Record<string, string> = {}
-      const contagemPrimeiroNome: Record<string, number> = {}
-      const mapaPrimeiroNome: Record<string, string> = {}
+      const nomesCompletosPorPrimeiro: Record<string, Set<string>> = {}
+
+      const registrarNomeCompleto = (nomeFormatado: string) => {
+        if (!nomeFormatado.includes(' ')) return
+        const primeiroNome = nomeFormatado.split(/\s+/)[0].toLowerCase()
+        if (!nomesCompletosPorPrimeiro[primeiroNome]) {
+          nomesCompletosPorPrimeiro[primeiroNome] = new Set()
+        }
+        nomesCompletosPorPrimeiro[primeiroNome].add(nomeFormatado)
+      }
 
       ;(profsCadastro ?? []).forEach(prof => {
-        const oficial = limparNome(prof.nome)
-        const lower = oficial.toLowerCase()
-        const primeiroNome = lower.split(/\s+/)[0]
+        const oficial = capitalizarNome(limparNome(prof.nome))
+        if (!oficial) return
+        nomeOficialExato[oficial.toLowerCase()] = oficial
+        registrarNomeCompleto(oficial)
+      })
 
-        nomeOficialExato[lower] = oficial
-        contagemPrimeiroNome[primeiroNome] = (contagemPrimeiroNome[primeiroNome] || 0) + 1
-        mapaPrimeiroNome[primeiroNome] = oficial
+      ;(aulas ?? []).forEach(a => {
+        const arrayProfs = parseProfessores(a.nome_professor)
+        arrayProfs?.forEach((profNome: string) => {
+          const limpo = limparNome(profNome)
+          const lower = limpo.toLowerCase()
+          if (!limpo || lower === 'sem professor') return
+          if (limpo.includes(' ')) {
+            const oficial = nomeOficialExato[lower] || capitalizarNome(limpo)
+            registrarNomeCompleto(oficial)
+          }
+        })
       })
 
       const resolverNomeProfessor = (nomeRaw: string): string => {
@@ -73,12 +112,14 @@ export default function InsightsTab() {
         const lower = limpo.toLowerCase()
         if (!limpo || lower === 'sem professor') return ''
 
-        if (nomeOficialExato[lower]) return nomeOficialExato[lower]
-
-        if (!lower.includes(' ') && contagemPrimeiroNome[lower] === 1) {
-          return mapaPrimeiroNome[lower]
+        if (!lower.includes(' ')) {
+          const candidatos = nomesCompletosPorPrimeiro[lower]
+          if (candidatos && candidatos.size === 1) {
+            return Array.from(candidatos)[0]
+          }
         }
 
+        if (nomeOficialExato[lower]) return nomeOficialExato[lower]
         return capitalizarNome(limpo)
       }
 
@@ -87,7 +128,8 @@ export default function InsightsTab() {
       let avulso = 0, pct = 0
       const meses: Record<string, number> = {}
       const clientes: Record<string, number> = {}
-      const profs: Record<string, number> = {}
+      const listaRegistrosProfs: RegistroProfRanking[] = []
+      const anosSet = new Set<string>([String(new Date().getFullYear())])
 
       const somarMes = (dataStr: string, valor: number) => {
         if (!dataStr) return
@@ -112,12 +154,17 @@ export default function InsightsTab() {
 
         if (!a.pacote_id) avulso += valorPago
 
+        const anoAula = typeof a.data_aula === 'string' ? a.data_aula.substring(0, 4) : ''
+        if (/^\d{4}$/.test(anoAula)) {
+          anosSet.add(anoAula)
+        }
+
         const arrayProfs = parseProfessores(a.nome_professor)
         if (arrayProfs && arrayProfs.length > 0) {
           arrayProfs.forEach((profNome: string) => {
             const nomeUnificado = resolverNomeProfessor(profNome)
             if (nomeUnificado) {
-              profs[nomeUnificado] = (profs[nomeUnificado] || 0) + 1
+              listaRegistrosProfs.push({ nome: nomeUnificado, ano: anoAula })
             }
           })
         }
@@ -155,16 +202,28 @@ export default function InsightsTab() {
         .slice(0, 5)
       setTopClientes(clientesArray)
 
-      const profsArray = Object.entries(profs)
-        .map(([nome, total]) => ({ nome, total }))
-        .sort((a, b) => b.total - a.total)
-        .slice(0, 5)
-      setTopProfessores(profsArray)
+      setRegistrosProfs(listaRegistrosProfs)
+      setAnosDisponiveis(Array.from(anosSet).sort((a, b) => Number(b) - Number(a)))
 
       setLoading(false)
     }
     fetchInsights()
   }, [])
+
+  // Calcula o Top 5 de professores dinamicamente conforme o ano selecionado
+  const topProfessores = useMemo(() => {
+    const profs: Record<string, number> = {}
+    registrosProfs.forEach(reg => {
+      if (anoRanking === 'todos' || reg.ano === anoRanking) {
+        profs[reg.nome] = (profs[reg.nome] || 0) + 1
+      }
+    })
+
+    return Object.entries(profs)
+      .map(([nome, total]) => ({ nome, total }))
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 5)
+  }, [registrosProfs, anoRanking])
 
   const totalCnpj = cnpjData.bancarizado + cnpjData.especie
   const pctBancarizado = totalCnpj > 0 ? Math.round((cnpjData.bancarizado / totalCnpj) * 100) : 0
@@ -275,24 +334,53 @@ export default function InsightsTab() {
             </div>
           </div>
 
+          {/* Ranking de Professores com Filtro de Ano */}
           <div className="bg-white rounded-[24px] shadow-sm border border-slate-100 p-5">
-            <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2 mb-4">
-              <GraduationCap size={16} className="text-violet-500" /> {labelRankingProfs}
-            </h3>
-            <span className="text-[10px] font-black uppercase text-slate-400 tracking-widest block mb-3">{labelTopVol}</span>
-            <div className="flex flex-col gap-2">
-              {topProfessores.map((p, i) => (
-                <div key={p.nome} className="flex justify-between items-center py-2 border-b border-slate-50 last:border-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[10px] font-black text-slate-300 w-4">{i + 1}º</span>
-                    <span className="text-xs font-bold text-slate-700 truncate max-w-[150px]">{p.nome}</span>
-                  </div>
-                  <span className="text-xs font-black text-slate-800">
-                    {p.total} <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{labelAulas}</span>
-                  </span>
-                </div>
-              ))}
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2">
+                <GraduationCap size={16} className="text-violet-500 shrink-0" /> {labelRankingProfs}
+              </h3>
+
+              <div className="relative shrink-0">
+                <select
+                  value={anoRanking}
+                  onChange={e => setAnoRanking(e.target.value)}
+                  className="appearance-none bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200/70 rounded-xl pl-3 pr-7 py-1.5 text-[11px] font-bold uppercase tracking-wider cursor-pointer outline-none transition-colors"
+                >
+                  <option value="todos">{labelTodosAnos}</option>
+                  {anosDisponiveis.map(ano => (
+                    <option key={ano} value={ano}>
+                      {ano}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={13} className="text-violet-500 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
             </div>
+
+            <span className="text-[10px] font-black uppercase text-slate-400 tracking-widest block mb-3">
+              {labelTopVol} • {anoRanking === 'todos' ? labelGeral : anoRanking}
+            </span>
+
+            {topProfessores.length === 0 ? (
+              <p className="text-xs font-medium text-slate-400 text-center py-4">
+                {labelVazioRanking}
+              </p>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {topProfessores.map((p, i) => (
+                  <div key={p.nome} className="flex justify-between items-center py-2 border-b border-slate-50 last:border-0 gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-[10px] font-black text-slate-300 w-4 shrink-0">{i + 1}º</span>
+                      <span className="text-xs font-bold text-slate-700 truncate">{p.nome}</span>
+                    </div>
+                    <span className="text-xs font-black text-slate-800 shrink-0 whitespace-nowrap">
+                      {p.total} <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{labelAulas}</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="bg-white rounded-[24px] shadow-sm border border-slate-100 p-5">
@@ -302,12 +390,12 @@ export default function InsightsTab() {
             <span className="text-[10px] font-black uppercase text-slate-400 tracking-widest block mb-3">{t.insightsTab.topAlunos}</span>
             <div className="flex flex-col gap-2">
               {topClientes.map((c, i) => (
-                <div key={c.nome} className="flex justify-between items-center py-2 border-b border-slate-50 last:border-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[10px] font-black text-slate-300 w-4">{i + 1}º</span>
-                    <span className="text-xs font-bold text-slate-700 truncate max-w-[150px]">{c.nome}</span>
+                <div key={c.nome} className="flex justify-between items-center py-2 border-b border-slate-50 last:border-0 gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-[10px] font-black text-slate-300 w-4 shrink-0">{i + 1}º</span>
+                    <span className="text-xs font-bold text-slate-700 truncate">{c.nome}</span>
                   </div>
-                  <span className="text-xs font-black text-slate-800">{formatarValor(c.total)}</span>
+                  <span className="text-xs font-black text-slate-800 shrink-0 whitespace-nowrap">{formatarValor(c.total)}</span>
                 </div>
               ))}
             </div>
